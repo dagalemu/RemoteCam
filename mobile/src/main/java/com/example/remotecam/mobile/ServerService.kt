@@ -50,6 +50,17 @@ import kotlin.concurrent.thread
 
 const val PORT = 8080
 
+/** State shared between the service and the phone screen (same process). */
+object RcState {
+    @Volatile var running = false
+    @Volatile var status = "idle"
+    @Volatile var accumMs = 0L      // recorded time before the current segment
+    @Volatile var segStart = 0L     // start of the current recording segment (elapsedRealtime)
+
+    fun recordedMs(): Long =
+        accumMs + if (status == "recording") SystemClock.elapsedRealtime() - segStart else 0L
+}
+
 /**
  * Foreground service on the phone:
  *  - HTTP server for the watch (commands, live preview, audio upload, video download)
@@ -62,18 +73,14 @@ class ServerService : LifecycleService() {
     @Volatile private var running = false
     private val main = Handler(Looper.getMainLooper())
 
-    @Volatile private var status = "idle"
-        set(value) {
-            field = value
-            RecState.state = value.substringBefore(' ').substringBefore(':')
-        }
+    private var status: String
+        get() = RcState.status
+        set(v) { RcState.status = v }
     @Volatile private var startedAt = 0L
     @Volatile private var cmdAt = 0L
     @Volatile private var startDelayMs = 0L
     @Volatile private var currentName = ""
     @Volatile private var lastUri: Uri? = null
-    @Volatile private var finalFile: File? = null
-    @Volatile private var finalName = ""
 
     private var recording: Recording? = null
     private var provider: ProcessCameraProvider? = null
@@ -90,8 +97,8 @@ class ServerService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        startForeground(1, buildNotification())
-        RecState.serviceRunning = true
+        startForeground(1, buildNotification("Waiting for commands from the watch"))
+        RcState.running = true
         if (!running) {
             running = true
             thread { runServer() }
@@ -169,20 +176,6 @@ class ServerService : LifecycleService() {
                     else respond(out, 200, "image/jpeg", jpg)
                 }
 
-                path == "/video" -> {
-                    val f = finalFile
-                    if (f != null && f.exists() && status.startsWith("ready")) {
-                        out.write(
-                            ("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n" +
-                                "Content-Length: ${f.length()}\r\nConnection: close\r\n\r\n").toByteArray()
-                        )
-                        f.inputStream().use { it.copyTo(out, 65536) }
-                        out.flush()
-                    } else {
-                        respond(out, 404, "text/plain", "no video".toByteArray())
-                    }
-                }
-
                 path == "/audio" && method == "POST" -> {
                     val len = headers["content-length"]?.toLongOrNull() ?: -1L
                     val lead = headers["x-lead-ms"]?.toLongOrNull() ?: 0L
@@ -216,8 +209,8 @@ class ServerService : LifecycleService() {
                         path.startsWith("/name") -> "RemoteCam:${Build.MANUFACTURER} ${Build.MODEL}"
                         path.startsWith("/start") -> { cmdAt = SystemClock.elapsedRealtime(); main.post { startRecording() }; "starting" }
                         path.startsWith("/stop") -> { main.post { stopRecording() }; "stopping" }
-                        path.startsWith("/pause") -> { main.post { recording?.pause() }; "pausing" }
-                        path.startsWith("/resume") -> { main.post { recording?.resume() }; "resuming" }
+                        path.startsWith("/pause") -> { main.post { pauseRecording() }; "pausing" }
+                        path.startsWith("/resume") -> { main.post { resumeRecording() }; "resuming" }
                         path.startsWith("/status") -> statusText()
                         else -> "unknown command"
                     }
@@ -228,7 +221,7 @@ class ServerService : LifecycleService() {
     }
 
     private fun statusText(): String =
-        if (status == "recording") "recording ${(SystemClock.elapsedRealtime() - startedAt) / 1000}s"
+        if (status == "recording") "recording ${RcState.recordedMs() / 1000}s"
         else status
 
     // ============================ Camera ============================
@@ -320,9 +313,9 @@ class ServerService : LifecycleService() {
     }
 
     private fun startRecording() {
-        if (status == "recording" || status == "starting" || status == "paused") return
+        if (status == "recording" || status == "starting") return
         status = "starting"
-        finalFile = null
+        RcState.accumMs = 0L
         lastPreviewAsk = SystemClock.elapsedRealtime()
         ensureBound { doStart() }
     }
@@ -351,17 +344,10 @@ class ServerService : LifecycleService() {
                         is VideoRecordEvent.Start -> {
                             startedAt = SystemClock.elapsedRealtime()
                             startDelayMs = startedAt - cmdAt
-                            RecState.accumulatedMs = 0L
-                            RecState.segStart = startedAt
+                            RcState.accumMs = 0L
+                            RcState.segStart = startedAt
                             status = "recording"
-                        }
-                        is VideoRecordEvent.Pause -> {
-                            RecState.accumulatedMs += SystemClock.elapsedRealtime() - RecState.segStart
-                            status = "paused"
-                        }
-                        is VideoRecordEvent.Resume -> {
-                            RecState.segStart = SystemClock.elapsedRealtime()
-                            status = "recording"
+                            updateNotification("Recording from watch")
                         }
                         is VideoRecordEvent.Finalize -> {
                             recording = null
@@ -371,6 +357,7 @@ class ServerService : LifecycleService() {
                                 lastUri = event.outputResults.outputUri
                                 status = "stopped"
                             }
+                            updateNotification("Waiting for commands from the watch")
                         }
                         else -> {}
                     }
@@ -382,6 +369,25 @@ class ServerService : LifecycleService() {
 
     private fun stopRecording() {
         recording?.stop()
+    }
+
+    /** Pause: the paused part is cut out of the video (jump cut), no gap is left. */
+    private fun pauseRecording() {
+        val r = recording ?: return
+        if (status != "recording") return
+        r.pause()
+        RcState.accumMs += SystemClock.elapsedRealtime() - RcState.segStart
+        status = "paused"
+        updateNotification("Paused")
+    }
+
+    private fun resumeRecording() {
+        val r = recording ?: return
+        if (status != "paused") return
+        r.resume()
+        RcState.segStart = SystemClock.elapsedRealtime()
+        status = "recording"
+        updateNotification("Recording from watch")
     }
 
     // ============================ Merge video + watch audio ============================
@@ -410,8 +416,7 @@ class ServerService : LifecycleService() {
                 }
                 try { contentResolver.delete(uri, null, null) } catch (e: Exception) {} // remove silent copy
             }
-            finalFile = out
-            finalName = name
+            out.delete()
             status = "ready: $name"
         } catch (e: Exception) {
             status = "error: mux ${e.message}"
@@ -503,22 +508,28 @@ class ServerService : LifecycleService() {
 
     // ============================ Notification ============================
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(text: String): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel("remotecam", "RemoteCam", NotificationManager.IMPORTANCE_LOW)
         )
         return Notification.Builder(this, "remotecam")
             .setContentTitle("RemoteCam is armed")
-            .setContentText("Waiting for commands from the watch")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .build()
     }
 
+    private fun updateNotification(text: String) {
+        try {
+            getSystemService(NotificationManager::class.java).notify(1, buildNotification(text))
+        } catch (e: Exception) {}
+    }
+
     override fun onDestroy() {
         running = false
-        RecState.serviceRunning = false
-        status = "idle"
+        RcState.running = false
+        RcState.status = "idle"
         main.removeCallbacks(idleCheck)
         recording?.stop()
         unbind()
