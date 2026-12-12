@@ -63,6 +63,10 @@ class ServerService : LifecycleService() {
     private val main = Handler(Looper.getMainLooper())
 
     @Volatile private var status = "idle"
+        set(value) {
+            field = value
+            RecState.state = value.substringBefore(' ').substringBefore(':')
+        }
     @Volatile private var startedAt = 0L
     @Volatile private var cmdAt = 0L
     @Volatile private var startDelayMs = 0L
@@ -87,6 +91,7 @@ class ServerService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         startForeground(1, buildNotification())
+        RecState.serviceRunning = true
         if (!running) {
             running = true
             thread { runServer() }
@@ -211,6 +216,8 @@ class ServerService : LifecycleService() {
                         path.startsWith("/name") -> "RemoteCam:${Build.MANUFACTURER} ${Build.MODEL}"
                         path.startsWith("/start") -> { cmdAt = SystemClock.elapsedRealtime(); main.post { startRecording() }; "starting" }
                         path.startsWith("/stop") -> { main.post { stopRecording() }; "stopping" }
+                        path.startsWith("/pause") -> { main.post { recording?.pause() }; "pausing" }
+                        path.startsWith("/resume") -> { main.post { recording?.resume() }; "resuming" }
                         path.startsWith("/status") -> statusText()
                         else -> "unknown command"
                     }
@@ -280,7 +287,7 @@ class ServerService : LifecycleService() {
     /** Camera is only kept on while the watch is looking at the preview or recording. */
     private val idleCheck = object : Runnable {
         override fun run() {
-            val busy = status == "recording" || status == "starting"
+            val busy = status == "recording" || status == "starting" || status == "paused"
             if (bound && !busy && SystemClock.elapsedRealtime() - lastPreviewAsk > 10_000) unbind()
             main.postDelayed(this, 3000)
         }
@@ -313,7 +320,7 @@ class ServerService : LifecycleService() {
     }
 
     private fun startRecording() {
-        if (status == "recording" || status == "starting") return
+        if (status == "recording" || status == "starting" || status == "paused") return
         status = "starting"
         finalFile = null
         lastPreviewAsk = SystemClock.elapsedRealtime()
@@ -344,6 +351,16 @@ class ServerService : LifecycleService() {
                         is VideoRecordEvent.Start -> {
                             startedAt = SystemClock.elapsedRealtime()
                             startDelayMs = startedAt - cmdAt
+                            RecState.accumulatedMs = 0L
+                            RecState.segStart = startedAt
+                            status = "recording"
+                        }
+                        is VideoRecordEvent.Pause -> {
+                            RecState.accumulatedMs += SystemClock.elapsedRealtime() - RecState.segStart
+                            status = "paused"
+                        }
+                        is VideoRecordEvent.Resume -> {
+                            RecState.segStart = SystemClock.elapsedRealtime()
                             status = "recording"
                         }
                         is VideoRecordEvent.Finalize -> {
@@ -500,6 +517,8 @@ class ServerService : LifecycleService() {
 
     override fun onDestroy() {
         running = false
+        RecState.serviceRunning = false
+        status = "idle"
         main.removeCallbacks(idleCheck)
         recording?.stop()
         unbind()
