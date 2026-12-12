@@ -137,7 +137,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        RcState.syncMs = prefs.getInt("sync", 0)
 
         // --- header: app name on the left, watch avatar + name on the right ---
         avatar = AvatarView(this)
@@ -342,30 +341,6 @@ class MainActivity : Activity() {
         if (k != Kind.OFF && k != Kind.NO_CAM) {
             col.addView(infoRow("Phone IP", phoneIp()), lp(topDp = 16))
             if (k == Kind.OK || k == Kind.REC) col.addView(infoRow("Camera", "Allowed"), lp(topDp = 8))
-
-            // sound sync lives here so the watch stays clean
-            val value = label("", 16f, C_TEXT, true).apply { gravity = Gravity.CENTER }
-            fun paint() {
-                val v = RcState.syncMs
-                value.text = (if (v > 0) "+" else "") + "$v ms"
-            }
-            fun change(delta: Int) {
-                RcState.syncMs += delta
-                prefs.edit().putInt("sync", RcState.syncMs).apply()
-                paint()
-            }
-            paint()
-            col.addView(LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                addView(label("Sound sync", 14f, C_SUB), LinearLayout.LayoutParams(0, -2, 1f))
-                addView(stepButton("−") { change(-50) }, LinearLayout.LayoutParams(dp(40), dp(40)))
-                addView(value, LinearLayout.LayoutParams(dp(84), -2))
-                addView(stepButton("+") { change(50) }, LinearLayout.LayoutParams(dp(40), dp(40)))
-            }, lp(topDp = 12))
-            col.addView(label("−  sound later      +  sound earlier", 11f, C_SUB).apply {
-                gravity = Gravity.END
-            }, lp(topDp = 2))
         }
 
         // the one button this state needs
@@ -403,15 +378,6 @@ class MainActivity : Activity() {
         orientation = LinearLayout.HORIZONTAL
         addView(label(name, 14f, C_SUB), LinearLayout.LayoutParams(0, -2, 1f))
         addView(label(value, 14f, C_TEXT, true).apply { gravity = Gravity.END }, LinearLayout.LayoutParams(0, -2, 2f))
-    }
-
-    private fun stepButton(text: String, onClick: () -> Unit) = TextView(this).apply {
-        this.text = text
-        textSize = 20f
-        setTextColor(C_TEXT)
-        gravity = Gravity.CENTER
-        background = rounded(C_LINE, 20)
-        setOnClickListener { onClick() }
     }
 
     // ============================ Permissions and service ============================

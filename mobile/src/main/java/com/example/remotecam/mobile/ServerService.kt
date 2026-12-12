@@ -60,7 +60,6 @@ object RcState {
     @Volatile var watchName = ""    // name the watch sent about itself
     @Volatile var lastSeen = 0L     // last time the watch talked to us (elapsedRealtime)
     @Volatile var everSeen = false  // has any watch connected since the app started
-    @Volatile var syncMs = 0        // sound sync nudge set on the phone (+ = sound earlier)
 
     /** Connected = the watch spoke to us in the last 10 seconds. */
     fun connected(): Boolean = everSeen && SystemClock.elapsedRealtime() - lastSeen < 10_000
@@ -107,7 +106,6 @@ class ServerService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         startForeground(1, buildNotification("Waiting for commands from the watch"))
         RcState.running = true
-        RcState.syncMs = getSharedPreferences("cfg", MODE_PRIVATE).getInt("sync", 0)
         if (!running) {
             running = true
             thread { runServer() }
@@ -418,8 +416,7 @@ class ServerService : LifecycleService() {
         }
         try {
             // audio starts earlier than the video by: lead (watch side) + camera start delay (phone side)
-            // plus the sound-sync nudge that is set on the phone
-            val trimUs = (leadMs + startDelayMs + RcState.syncMs) * 1000L
+            val trimUs = (leadMs + startDelayMs) * 1000L
             val out = muxFinal(uri, audio, trimUs)
 
             val name = "${currentName}_sound.mp4"
