@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -89,6 +90,7 @@ class ServerService : LifecycleService() {
             }
             val body = when {
                 path.startsWith("/ping") -> "pong"
+                path.startsWith("/name") -> "RemoteCam:${Build.MANUFACTURER} ${Build.MODEL}"
                 path.startsWith("/start") -> { main.post { startRecording() }; "starting" }
                 path.startsWith("/stop") -> { main.post { stopRecording() }; "stopping" }
                 path.startsWith("/status") -> statusText()
