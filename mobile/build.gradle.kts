@@ -8,14 +8,13 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.example.remotecam" // MUST be identical in both apps
+        applicationId = "com.example.remotecam"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
 
-    // Same key for both apps and for every build (required by the Data Layer)
     signingConfigs {
         getByName("debug") {
             storeFile = rootProject.file("debug.keystore")
@@ -30,8 +29,4 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-}
-
-dependencies {
-    implementation("com.google.android.gms:play-services-wearable:18.2.0")
 }
