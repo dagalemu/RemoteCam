@@ -9,10 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "com.example.remotecam"
-        minSdk = 26
+        minSdk = 29 // Android 10+ (needed to save videos into the Gallery)
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
     }
 
     signingConfigs {
@@ -29,4 +29,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    implementation("androidx.camera:camera-core:1.3.4")
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("androidx.camera:camera-video:1.3.4")
+    implementation("androidx.lifecycle:lifecycle-service:2.7.0")
 }
