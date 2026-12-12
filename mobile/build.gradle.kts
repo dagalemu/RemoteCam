@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.remotecam"
         minSdk = 29 // Android 10+ (needed to save videos into the Gallery)
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.6"
+        versionCode = 7
+        versionName = "0.7"
     }
 
     signingConfigs {
@@ -37,4 +37,5 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:1.3.4")
     implementation("androidx.camera:camera-video:1.3.4")
     implementation("androidx.lifecycle:lifecycle-service:2.7.0")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
 }

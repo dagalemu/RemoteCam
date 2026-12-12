@@ -3,6 +3,7 @@ package com.example.remotecam.mobile
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.app.RecoverableSecurityException
 import android.content.ContentResolver
 import android.content.Context
@@ -19,24 +20,21 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
-import android.text.SpannableString
-import android.text.Spanned
-import android.text.style.ForegroundColorSpan
+import android.text.TextUtils
 import android.util.LruCache
 import android.util.Size
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.AbsListView
-import android.widget.BaseAdapter
+import android.view.Window
 import android.widget.FrameLayout
-import android.widget.GridView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ListView
 import android.widget.PopupMenu
 import android.widget.TextView
 import android.widget.Toast
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.text.SimpleDateFormat
@@ -55,14 +53,24 @@ private data class Clip(
     val hasSound get() = name.contains("_sound")
 }
 
+/** What the recordings grid is made of: a full-width date header or one video square. */
+private sealed class Row {
+    class Head(val text: String) : Row()
+    class Cell(val clip: Clip) : Row()
+}
+
+/** What the avatar in the top corner is telling you. */
+private enum class Kind { OK, REC, NO_WATCH, LOST, OFF, NO_CAM }
+
 /** Videos are loaded this many at a time while you scroll. */
 private const val PAGE = 30
 
 /*
  * Colours follow the 60-30-10 rule:
  *   60%  C_BG       soft grey page background
- *   30%  C_SURFACE  white cards, rows, plus dark text on them
- *   10%  C_ACCENT   the one blue: buttons, active toggle, status dot
+ *   30%  C_SURFACE  white sheet / avatar, plus dark text on them
+ *   10%  C_ACCENT   the one blue: buttons and the "!" badge
+ * Green is a status colour only: the avatar ring when the watch is connected.
  */
 private val C_BG = 0xFFF2F4F7.toInt()
 private val C_SURFACE = 0xFFFFFFFF.toInt()
@@ -71,6 +79,7 @@ private val C_SUB = 0xFF6A7079.toInt()
 private val C_LINE = 0xFFE5E8EC.toInt()
 private val C_OFF = 0xFFB0B5BC.toInt()
 private val C_ACCENT = 0xFF0B6BCB.toInt()
+private val C_GREEN = 0xFF2E9E5B.toInt()
 
 class MainActivity : Activity() {
 
@@ -80,26 +89,19 @@ class MainActivity : Activity() {
     private val cache = LruCache<String, Bitmap>(120)
     private val prefs by lazy { getSharedPreferences("cfg", Context.MODE_PRIVATE) }
 
-    private lateinit var cardTitle: TextView
-    private lateinit var cardSub: TextView
-    private lateinit var cardBtn: TextView
-    private lateinit var tabList: TextView
-    private lateinit var tabGrid: TextView
-    private lateinit var countText: TextView
-    private lateinit var listView: ListView
-    private lateinit var gridView: GridView
+    private lateinit var avatar: AvatarView
+    private lateinit var watchText: TextView
+    private lateinit var recycler: RecyclerView
     private lateinit var emptyText: TextView
-    private val listAdapter = ClipAdapter(false)
-    private val gridAdapter = ClipAdapter(true)
+    private val adapter = GridAdapter()
 
     private val clips = mutableListOf<Clip>()
+    private val rows = mutableListOf<Row>()
     private var loading = false
     private var endReached = false
     private var gen = 0
-    private var gridMode = false
 
     private var lastStatus = ""
-    private var lastShown = ""
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -122,7 +124,7 @@ class MainActivity : Activity() {
         setTextColor(fg)
         setTypeface(typeface, Typeface.BOLD)
         gravity = Gravity.CENTER
-        setPadding(dp(18), dp(9), dp(18), dp(9))
+        setPadding(dp(18), dp(11), dp(18), dp(11))
         background = rounded(bg, 22)
         setOnClickListener { onClick() }
     }
@@ -135,85 +137,57 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        gridMode = prefs.getBoolean("grid", false)
+        RcState.syncMs = prefs.getInt("sync", 0)
 
-        // --- status card ---
-        cardTitle = label("", 18f, C_TEXT, true)
-        cardSub = label("", 13f, C_SUB)
-        cardBtn = pill("", C_ACCENT, Color.WHITE) {}
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = rounded(C_SURFACE)
-            addView(cardTitle)
-            addView(cardSub, lp(topDp = 3))
-            addView(cardBtn, lp(topDp = 10))
+        // --- header: app name on the left, watch avatar + name on the right ---
+        avatar = AvatarView(this)
+        watchText = label("", 14f, C_TEXT, true).apply {
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(130)
         }
-
-        // --- List | Grid toggle ---
-        tabList = tab("List") { setMode(false) }
-        tabGrid = tab("Grid") { setMode(true) }
-        val toggle = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = rounded(C_SURFACE, 20)
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-            addView(tabList)
-            addView(tabGrid)
-        }
-
-        val titleRow = LinearLayout(this).apply {
+        val watchBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(label("RemoteCam", 26f, C_TEXT, true), LinearLayout.LayoutParams(0, -2, 1f))
-            addView(toggle)
+            setPadding(dp(6), dp(4), dp(2), dp(4))
+            addView(watchText, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(10) })
+            addView(avatar, LinearLayout.LayoutParams(dp(44), dp(44)))
+            setOnClickListener { showSheet() }
         }
-
-        countText = label("Recordings", 15f, C_SUB, true)
-
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(18), dp(16), dp(8))
-            addView(titleRow, lp())
-            addView(card, lp(topDp = 14))
-            addView(countText, lp(topDp = 16))
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(14), dp(12), dp(6))
+            addView(label("RemoteCam", 26f, C_TEXT, true), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(watchBox)
         }
 
-        // --- the two views of the same data ---
-        val scroll = object : AbsListView.OnScrollListener {
-            override fun onScrollStateChanged(view: AbsListView, state: Int) {}
-            override fun onScroll(view: AbsListView, first: Int, visible: Int, total: Int) {
-                if (total > 0 && first + visible >= total - 8) loadMore()
-            }
+        // --- recordings grid with full-width date headers ---
+        val lm = GridLayoutManager(this, 3)
+        lm.spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
+            override fun getSpanSize(position: Int) =
+                if (rows.getOrNull(position) is Row.Head) 3 else 1
         }
-
-        listView = ListView(this).apply {
-            adapter = listAdapter
-            divider = ColorDrawable(C_LINE)
-            dividerHeight = 1
-            selector = ColorDrawable(0)
-            setBackgroundColor(C_SURFACE)
-            setOnScrollListener(scroll)
-        }
-        gridView = GridView(this).apply {
-            adapter = gridAdapter
-            numColumns = 3
-            horizontalSpacing = dp(4)
-            verticalSpacing = dp(4)
-            selector = ColorDrawable(0)
-            setOnScrollListener(scroll)
+        recycler = RecyclerView(this).apply {
+            layoutManager = lm
+            adapter = this@MainActivity.adapter
+            isVerticalScrollBarEnabled = false      // no scrollbar: endless scrolling
+            overScrollMode = View.OVER_SCROLL_NEVER
+            clipToPadding = false
+            setPadding(dp(14), 0, dp(14), dp(16))
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    val last = lm.findLastVisibleItemPosition()
+                    if (rows.isNotEmpty() && last >= rows.size - 12) loadMore()
+                }
+            })
         }
         emptyText = label("No recordings yet.\nPress REC on your watch.", 14f, C_SUB).apply {
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
-
         val content = FrameLayout(this).apply {
-            addView(listView, FrameLayout.LayoutParams(-1, -1).apply {
-                setMargins(dp(16), 0, dp(16), 0)
-            })
-            addView(gridView, FrameLayout.LayoutParams(-1, -1).apply {
-                setMargins(dp(16), 0, dp(16), 0)
-            })
+            addView(recycler, FrameLayout.LayoutParams(-1, -1))
             addView(emptyText, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         }
 
@@ -224,35 +198,13 @@ class MainActivity : Activity() {
             addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         })
 
-        setMode(gridMode)
+        refreshHeader()
         if (!prefs.getBoolean("disabled", false)) enableServer()
-    }
-
-    private fun tab(text: String, onClick: () -> Unit) = TextView(this).apply {
-        this.text = text
-        textSize = 14f
-        gravity = Gravity.CENTER
-        setPadding(dp(16), dp(6), dp(16), dp(6))
-        setOnClickListener { onClick() }
-    }
-
-    private fun setMode(grid: Boolean) {
-        gridMode = grid
-        prefs.edit().putBoolean("grid", grid).apply()
-        listView.visibility = if (grid) View.GONE else View.VISIBLE
-        gridView.visibility = if (grid) View.VISIBLE else View.GONE
-        fun style(t: TextView, on: Boolean) {
-            t.setTextColor(if (on) Color.WHITE else C_SUB)
-            t.setTypeface(null, if (on) Typeface.BOLD else Typeface.NORMAL)
-            t.background = if (on) rounded(C_ACCENT, 17) else ColorDrawable(0)
-        }
-        style(tabList, !grid)
-        style(tabGrid, grid)
     }
 
     override fun onResume() {
         super.onResume()
-        refreshCard()
+        refreshHeader()
         reload()
         ui.postDelayed(poll, 1000)
     }
@@ -264,7 +216,7 @@ class MainActivity : Activity() {
 
     private val poll = object : Runnable {
         override fun run() {
-            refreshCard()
+            refreshHeader()
             val st = RcState.status
             if (st != lastStatus) {
                 lastStatus = st
@@ -274,69 +226,195 @@ class MainActivity : Activity() {
         }
     }
 
-    // ============================ Status card ============================
+    // ============================ Avatar and sheet ============================
 
     private fun mmss(ms: Long): String {
         val s = ms / 1000
         return "%02d:%02d".format(s / 60, s % 60)
     }
 
-    private fun setCard(
-        dot: Int, title: String, sub: String, btn: String?,
-        primary: Boolean = true, action: () -> Unit = {}
-    ) {
-        val key = "$dot|$title|$sub|$btn"
-        if (key == lastShown) return
-        lastShown = key
-        val sp = SpannableString("●  $title")
-        sp.setSpan(ForegroundColorSpan(dot), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        cardTitle.text = sp
-        cardSub.text = sub
-        cardSub.visibility = if (sub.isEmpty()) View.GONE else View.VISIBLE
-        if (btn == null) {
-            cardBtn.visibility = View.GONE
-        } else {
-            cardBtn.visibility = View.VISIBLE
-            cardBtn.text = btn
-            cardBtn.setTextColor(if (primary) Color.WHITE else C_TEXT)
-            cardBtn.background = rounded(if (primary) C_ACCENT else C_LINE, 22)
-            cardBtn.setOnClickListener { action() }
+    private fun kind(): Kind {
+        val st = RcState.status
+        return when {
+            !hasCamera() -> Kind.NO_CAM
+            !RcState.running -> Kind.OFF
+            st == "recording" || st == "paused" || st == "starting" || st == "stopped" || st == "muxing" -> Kind.REC
+            RcState.connected() -> Kind.OK
+            RcState.everSeen -> Kind.LOST
+            else -> Kind.NO_WATCH
         }
     }
 
-    private fun refreshCard() {
-        val st = RcState.status
-        when {
-            !hasCamera() -> setCard(
-                C_OFF, "Camera permission needed",
-                "Allow it once so the camera can run in the background.",
-                "Allow camera"
-            ) { enableServer() }
+    private fun watchName() = RcState.watchName.ifEmpty { "Watch" }
 
-            !RcState.running -> setCard(
-                C_OFF, "Not running", "Remote camera is off.", "Enable remote camera"
-            ) {
+    /** Text shown next to the avatar. */
+    private fun shortText(k: Kind): String {
+        val st = RcState.status
+        return when (k) {
+            Kind.OK -> watchName()
+            Kind.REC -> when (st) {
+                "recording" -> "● ${mmss(RcState.recordedMs())}"
+                "paused" -> "Paused ${mmss(RcState.recordedMs())}"
+                "starting" -> "Starting…"
+                else -> "Adding sound…"
+            }
+            Kind.NO_WATCH -> "No watch"
+            Kind.LOST -> "Connection lost"
+            Kind.OFF -> "Off"
+            Kind.NO_CAM -> "Allow camera"
+        }
+    }
+
+    private fun styleAvatar(a: AvatarView, k: Kind) {
+        val green = k == Kind.OK || k == Kind.REC
+        a.ringColor = if (green) C_GREEN else C_OFF
+        a.badge = k == Kind.OFF || k == Kind.NO_CAM
+        a.badgeColor = C_ACCENT
+        a.inkColor = C_TEXT
+        // the letter only once a watch has really connected; before that, a watch drawing
+        val n = RcState.watchName
+        a.letter = if (RcState.everSeen && n.isNotEmpty())
+            n.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "" else ""
+        a.setPulsing(k == Kind.REC && RcState.status == "recording")
+        a.invalidate()
+    }
+
+    private fun refreshHeader() {
+        val k = kind()
+        styleAvatar(avatar, k)
+        val t = shortText(k)
+        if (watchText.text.toString() != t) watchText.text = t
+        watchText.setTextColor(if (k == Kind.OK || k == Kind.REC) C_TEXT else C_SUB)
+    }
+
+    private fun showSheet() {
+        val k = kind()
+        val d = Dialog(this)
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(24))
+            background = GradientDrawable().apply {
+                setColor(C_SURFACE)
+                val r = dp(22).toFloat()
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            }
+        }
+
+        // top: avatar + title + sub line
+        val av = AvatarView(this)
+        styleAvatar(av, k)
+        val (title, sub) = when (k) {
+            Kind.OK, Kind.REC -> watchName() to "Connected"
+            Kind.NO_WATCH -> "No watch" to "Waiting for the watch"
+            Kind.LOST -> watchName() to "Connection lost"
+            Kind.OFF -> "Remote camera is off" to ""
+            Kind.NO_CAM -> "Camera not allowed" to ""
+        }
+        val texts = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(label(title, 18f, C_TEXT, true))
+            if (sub.isNotEmpty()) addView(label(sub, 13f, C_SUB), lp(topDp = 2))
+        }
+        col.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(av, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(texts, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(14) })
+        }, lp())
+
+        // body text
+        when (k) {
+            Kind.NO_WATCH, Kind.LOST -> col.addView(
+                label(
+                    "To connect:\n1.  Turn on the phone hotspot\n2.  Connect the watch to it\n" +
+                        "3.  Open RemoteCam on the watch", 14f, C_TEXT
+                ), lp(topDp = 16)
+            )
+            Kind.NO_CAM -> col.addView(
+                label("The camera must be allowed to run in the background.", 14f, C_TEXT), lp(topDp = 16)
+            )
+            else -> {}
+        }
+
+        // details, only when the remote camera is really running
+        if (k != Kind.OFF && k != Kind.NO_CAM) {
+            col.addView(infoRow("Phone IP", phoneIp()), lp(topDp = 16))
+            if (k == Kind.OK || k == Kind.REC) col.addView(infoRow("Camera", "Allowed"), lp(topDp = 8))
+
+            // sound sync lives here so the watch stays clean
+            val value = label("", 16f, C_TEXT, true).apply { gravity = Gravity.CENTER }
+            fun paint() {
+                val v = RcState.syncMs
+                value.text = (if (v > 0) "+" else "") + "$v ms"
+            }
+            fun change(delta: Int) {
+                RcState.syncMs += delta
+                prefs.edit().putInt("sync", RcState.syncMs).apply()
+                paint()
+            }
+            paint()
+            col.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(label("Sound sync", 14f, C_SUB), LinearLayout.LayoutParams(0, -2, 1f))
+                addView(stepButton("−") { change(-50) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+                addView(value, LinearLayout.LayoutParams(dp(84), -2))
+                addView(stepButton("+") { change(50) }, LinearLayout.LayoutParams(dp(40), dp(40)))
+            }, lp(topDp = 12))
+            col.addView(label("−  sound later      +  sound earlier", 11f, C_SUB).apply {
+                gravity = Gravity.END
+            }, lp(topDp = 2))
+        }
+
+        // the one button this state needs
+        when (k) {
+            Kind.OFF -> col.addView(pill("Enable remote camera", C_ACCENT, Color.WHITE) {
                 prefs.edit().putBoolean("disabled", false).apply()
                 enableServer()
-            }
-
-            st == "recording" -> setCard(C_ACCENT, "Recording from watch  ${mmss(RcState.recordedMs())}", "", null)
-            st == "paused" -> setCard(C_ACCENT, "Paused  ${mmss(RcState.recordedMs())}", "", null)
-            st == "starting" -> setCard(C_ACCENT, "Starting camera…", "", null)
-            st == "stopped" || st == "muxing" -> setCard(C_ACCENT, "Adding sound…", "", null)
-
-            else -> setCard(
-                C_ACCENT, "Armed",
-                "Phone IP  ${phoneIp()}\nLeave this app in Recents (don't swipe it away).",
-                "Disable", primary = false
-            ) {
+                d.dismiss()
+            }, lp(topDp = 20))
+            Kind.NO_CAM -> col.addView(pill("Allow camera", C_ACCENT, Color.WHITE) {
+                enableServer()
+                d.dismiss()
+            }, lp(topDp = 20))
+            else -> col.addView(pill("Disable remote camera", C_LINE, C_TEXT) {
                 prefs.edit().putBoolean("disabled", true).apply()
                 stopService(Intent(this, ServerService::class.java))
                 RcState.running = false
                 RcState.status = "idle"
-            }
+                refreshHeader()
+                d.dismiss()
+            }, lp(topDp = 20))
         }
+
+        d.setContentView(col)
+        d.window?.apply {
+            setBackgroundDrawable(ColorDrawable(0))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+            setWindowAnimations(android.R.style.Animation_InputMethod)
+        }
+        d.show()
     }
+
+    private fun infoRow(name: String, value: String) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        addView(label(name, 14f, C_SUB), LinearLayout.LayoutParams(0, -2, 1f))
+        addView(label(value, 14f, C_TEXT, true).apply { gravity = Gravity.END }, LinearLayout.LayoutParams(0, -2, 2f))
+    }
+
+    private fun stepButton(text: String, onClick: () -> Unit) = TextView(this).apply {
+        this.text = text
+        textSize = 20f
+        setTextColor(C_TEXT)
+        gravity = Gravity.CENTER
+        background = rounded(C_LINE, 20)
+        setOnClickListener { onClick() }
+    }
+
+    // ============================ Permissions and service ============================
 
     private fun hasCamera() =
         checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -350,7 +428,7 @@ class MainActivity : Activity() {
 
         if (hasCamera()) startServer()
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
-        refreshCard()
+        refreshHeader()
     }
 
     override fun onRequestPermissionsResult(
@@ -358,7 +436,7 @@ class MainActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (hasCamera() && !prefs.getBoolean("disabled", false)) startServer()
-        refreshCard()
+        refreshHeader()
     }
 
     private fun startServer() {
@@ -461,27 +539,109 @@ class MainActivity : Activity() {
     }
 
     private fun changed() {
-        listAdapter.notifyDataSetChanged()
-        gridAdapter.notifyDataSetChanged()
+        rebuildRows()
+        adapter.notifyDataSetChanged()
         emptyText.visibility = if (clips.isEmpty() && !loading) View.VISIBLE else View.GONE
-        countText.text = when {
-            clips.isEmpty() -> "Recordings"
-            endReached -> "Recordings · ${clips.size}"
-            else -> "Recordings · ${clips.size}+"
+    }
+
+    // ============================ Date headers ============================
+
+    private fun startOfDay(ms: Long): Long = Calendar.getInstance().apply {
+        timeInMillis = ms
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+
+    /** Today, Yesterday, "Mon 8 Dec" for this week, "November 2026" for older ones. */
+    private fun sectionText(ms: Long): String {
+        val days = Math.round((startOfDay(System.currentTimeMillis()) - startOfDay(ms)) / 86_400_000.0).toInt()
+        return when {
+            days <= 0 -> "Today"
+            days == 1 -> "Yesterday"
+            days < 7 -> SimpleDateFormat("EEE d MMM", Locale.getDefault()).format(Date(ms))
+            else -> SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Date(ms))
         }
     }
 
-    // ============================ Adapter (list rows and grid cells) ============================
-
-    private inner class ClipAdapter(val grid: Boolean) : BaseAdapter() {
-        override fun getCount() = clips.size
-        override fun getItem(position: Int) = clips[position]
-        override fun getItemId(position: Int) = position.toLong()
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val c = clips[position]
-            return if (grid) gridCell(c, convertView) else listRow(c, convertView)
+    private fun rebuildRows() {
+        rows.clear()
+        var last = ""
+        for (c in clips) {
+            val h = sectionText(c.dateMs)
+            if (h != last) {
+                rows += Row.Head(h)
+                last = h
+            }
+            rows += Row.Cell(c)
         }
+    }
+
+    // ============================ Grid ============================
+
+    private class HeadHolder(val text: TextView) : RecyclerView.ViewHolder(text)
+    private class CellHolder(root: View, val thumb: ImageView, val dur: TextView, val tag: TextView) :
+        RecyclerView.ViewHolder(root)
+
+    private inner class GridAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        override fun getItemCount() = rows.size
+        override fun getItemViewType(position: Int) = if (rows[position] is Row.Head) 0 else 1
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder =
+            if (viewType == 0) newHead() else newCell()
+
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            when (val r = rows[position]) {
+                is Row.Head -> (holder as HeadHolder).text.text = r.text
+                is Row.Cell -> bindCell(holder as CellHolder, r.clip)
+            }
+        }
+    }
+
+    private fun newHead(): HeadHolder {
+        val t = label("", 15f, C_SUB, true).apply {
+            setPadding(dp(4), dp(18), dp(4), dp(6))
+            layoutParams = RecyclerView.LayoutParams(-1, -2)
+        }
+        return HeadHolder(t)
+    }
+
+    private fun newCell(): CellHolder {
+        // three squares per row; the recycler has 14dp padding on each side
+        val side = (resources.displayMetrics.widthPixels - dp(28)) / 3
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = rounded(C_LINE, 8)
+            clipToOutline = true
+        }
+        fun badge() = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = rounded(0x99000000.toInt(), 8)
+        }
+        val dur = badge()
+        val tag = badge().apply { text = "No sound" }
+        val root = FrameLayout(this).apply {
+            layoutParams = RecyclerView.LayoutParams(-1, side)
+            addView(thumb, FrameLayout.LayoutParams(-1, -1).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
+            addView(dur, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(6), dp(6))
+            })
+            addView(tag, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+                setMargins(dp(6), dp(6), 0, 0)
+            })
+        }
+        return CellHolder(root, thumb, dur, tag)
+    }
+
+    private fun bindCell(h: CellHolder, c: Clip) {
+        h.dur.text = mmss(c.durMs)
+        h.tag.visibility = if (c.hasSound) View.GONE else View.VISIBLE
+        loadThumb(h.thumb, c)
+        h.itemView.setOnClickListener { play(c) }
+        h.itemView.setOnLongClickListener { showMenu(it, c); true }
     }
 
     private fun loadThumb(iv: ImageView, c: Clip) {
@@ -504,107 +664,19 @@ class MainActivity : Activity() {
         }
     }
 
-    private class RowHolder(
-        val thumb: ImageView, val title: TextView, val info: TextView, val more: TextView
-    )
-
-    private fun listRow(c: Clip, convert: View?): View {
-        val root: View
-        val h: RowHolder
-        if (convert != null) {
-            root = convert
-            h = convert.tag as RowHolder
-        } else {
-            val thumb = ImageView(this).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                background = rounded(C_LINE, 10)
-                clipToOutline = true
-            }
-            val title = label("", 16f, C_TEXT, true)
-            val info = label("", 13f, C_SUB)
-            val texts = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(title)
-                addView(info, lp(topDp = 2))
-            }
-            val more = TextView(this).apply {
-                text = "⋮"
-                textSize = 24f
-                setTextColor(C_SUB)
-                gravity = Gravity.CENTER
-            }
-            root = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(10), dp(2), dp(10))
-                addView(thumb, LinearLayout.LayoutParams(dp(72), dp(72)))
-                addView(texts, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
-                addView(more, LinearLayout.LayoutParams(dp(44), dp(56)))
-            }
-            h = RowHolder(thumb, title, info, more)
-            root.tag = h
-        }
-        h.title.text = whenText(c.dateMs)
-        h.info.text = "${mmss(c.durMs)} · ${sizeText(c.size)}" + if (c.hasSound) "" else " · No sound"
-        loadThumb(h.thumb, c)
-        h.more.setOnClickListener { showMenu(it, c) }
-        root.setOnClickListener { play(c) }
-        return root
-    }
-
-    private class CellHolder(val thumb: ImageView, val dur: TextView, val tag: TextView)
-
-    private fun gridCell(c: Clip, convert: View?): View {
-        val side = (resources.displayMetrics.widthPixels - dp(32) - dp(8)) / 3
-        val root: View
-        val h: CellHolder
-        if (convert != null) {
-            root = convert
-            h = convert.tag as CellHolder
-        } else {
-            val thumb = ImageView(this).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                background = rounded(C_LINE, 8)
-                clipToOutline = true
-            }
-            fun badge() = TextView(this).apply {
-                textSize = 11f
-                setTextColor(Color.WHITE)
-                setPadding(dp(6), dp(2), dp(6), dp(2))
-                background = rounded(0x99000000.toInt(), 8)
-            }
-            val dur = badge()
-            val tag = badge().apply { text = "No sound" }
-            root = FrameLayout(this).apply {
-                addView(thumb, FrameLayout.LayoutParams(-1, -1))
-                addView(dur, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
-                    setMargins(0, 0, dp(4), dp(4))
-                })
-                addView(tag, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
-                    setMargins(dp(4), dp(4), 0, 0)
-                })
-            }
-            h = CellHolder(thumb, dur, tag)
-            root.tag = h
-        }
-        root.layoutParams = AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, side)
-        h.dur.text = mmss(c.durMs)
-        h.tag.visibility = if (c.hasSound) View.GONE else View.VISIBLE
-        loadThumb(h.thumb, c)
-        root.setOnClickListener { play(c) }
-        root.setOnLongClickListener { showMenu(it, c); true }
-        return root
-    }
+    // ============================ Video actions ============================
 
     private fun showMenu(anchor: View, c: Clip) {
         val popup = PopupMenu(this, anchor)
         popup.menu.add("Play")
         popup.menu.add("Share")
+        popup.menu.add("Details")
         popup.menu.add("Delete")
         popup.setOnMenuItemClickListener {
             when (it.title.toString()) {
                 "Play" -> play(c)
                 "Share" -> share(c)
+                "Details" -> details(c)
                 "Delete" -> confirmDelete(c)
             }
             true
@@ -612,23 +684,22 @@ class MainActivity : Activity() {
         popup.show()
     }
 
-    private fun whenText(ms: Long): String {
-        val now = Calendar.getInstance()
-        val then = Calendar.getInstance().apply { timeInMillis = ms }
-        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
-        val sameYear = now.get(Calendar.YEAR) == then.get(Calendar.YEAR)
-        val diff = now.get(Calendar.DAY_OF_YEAR) - then.get(Calendar.DAY_OF_YEAR)
-        return when {
-            sameYear && diff == 0 -> "Today $time"
-            sameYear && diff == 1 -> "Yesterday $time"
-            else -> SimpleDateFormat("d MMM yyyy  HH:mm", Locale.getDefault()).format(Date(ms))
-        }
-    }
+    private fun whenText(ms: Long): String =
+        SimpleDateFormat("EEE d MMM yyyy, HH:mm", Locale.getDefault()).format(Date(ms))
 
     private fun sizeText(b: Long): String =
         if (b >= 1_000_000) "${b / 1_000_000} MB" else "${maxOf(b / 1000, 1)} KB"
 
-    // ============================ Row actions ============================
+    private fun details(c: Clip) {
+        AlertDialog.Builder(this)
+            .setTitle("Details")
+            .setMessage(
+                "Recorded:  ${whenText(c.dateMs)}\nLength:  ${mmss(c.durMs)}\n" +
+                    "Size:  ${sizeText(c.size)}\nSound:  ${if (c.hasSound) "yes" else "no"}"
+            )
+            .setPositiveButton("OK", null)
+            .show()
+    }
 
     private fun play(c: Clip) {
         try {

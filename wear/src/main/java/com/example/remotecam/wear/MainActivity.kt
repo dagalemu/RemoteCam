@@ -15,7 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.os.Vibrator
-import android.text.InputType
+import android.provider.Settings
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
@@ -23,7 +23,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -35,6 +34,7 @@ import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -50,7 +50,7 @@ private const val C_AMBER = 0xFFFFB300.toInt()
 private const val C_ACCENT = 0xFF1E88E5.toInt()
 private const val C_ACCENT_TXT = 0xFF4FC3F7.toInt()
 
-private enum class Screen { SEARCHING, PICK, NOT_FOUND, CAMERA, PROCESSING, DONE, ERROR, SETTINGS }
+private enum class Screen { SEARCHING, PICK, NOT_FOUND, CAMERA, PROCESSING, DONE, ERROR }
 private enum class Rec { READY, RECORDING, PAUSED }
 
 class MainActivity : Activity() {
@@ -58,14 +58,12 @@ class MainActivity : Activity() {
     // ---- screens ----
     private val screens = mutableMapOf<Screen, View>()
     @Volatile private var current = Screen.SEARCHING
-    private var settingsFrom = Screen.CAMERA
 
     // ---- views we update ----
     private lateinit var searchingDots: TextView
     private lateinit var pickList: LinearLayout
     private lateinit var notFoundText: TextView
     private lateinit var camTitle: TextView
-    private lateinit var camGear: IconButton
     private lateinit var camGrid: IconButton
     private lateinit var camRec: IconButton
     private lateinit var camPause: IconButton
@@ -75,18 +73,13 @@ class MainActivity : Activity() {
     private lateinit var previewHint: TextView
     private lateinit var doneName: TextView
     private lateinit var errorText: TextView
-    private lateinit var syncValue: TextView
-    private lateinit var manualIp: EditText
-    private lateinit var settingsMsg: TextView
     private val stepDots = mutableListOf<View>()
     private val stepTexts = mutableListOf<TextView>()
 
     // ---- state ----
     private var phoneIp: String? = null
     private var phoneName = ""
-    private var syncMs = 0
     private var gridOn = true
-    @Volatile private var previewOn = true
     @Volatile private var previewRunning = false
     @Volatile private var resumed = false
     @Volatile private var scanning = false
@@ -170,15 +163,23 @@ class MainActivity : Activity() {
         else m.take(80).ifEmpty { "Something went wrong" }
     }
 
+    /** The name this watch tells the phone (shown on the phone's avatar). */
+    private val watchName: String by lazy {
+        val n = try { Settings.Global.getString(contentResolver, "device_name") } catch (e: Exception) { null }
+        (if (n.isNullOrBlank()) Build.MODEL else n).take(40)
+    }
+
+    private fun HttpURLConnection.tagWatch() {
+        setRequestProperty("X-Watch", URLEncoder.encode(watchName, "UTF-8"))
+    }
+
     private fun shortName(n: String) = n.substringAfter(' ', n).take(12)
 
     // ============================ build the screens ============================
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        syncMs = prefs.getInt("sync", 0)
         gridOn = prefs.getBoolean("grid", true)
-        previewOn = prefs.getBoolean("preview", true)
 
         val root = FrameLayout(this).apply { setBackgroundColor(C_BG) }
 
@@ -195,7 +196,6 @@ class MainActivity : Activity() {
         add(Screen.PROCESSING, buildProcessing())
         add(Screen.DONE, buildDone())
         add(Screen.ERROR, buildError())
-        add(Screen.SETTINGS, buildSettings())
         setContentView(root)
 
         scan()
@@ -234,18 +234,19 @@ class MainActivity : Activity() {
             setPadding(dp(6), dp(4), dp(6), dp(4))
         }
 
-        camGear = IconButton(this, Icon.GEAR, C_TEXT).apply {
-            setOnClickListener { if (rec == Rec.READY && !busy) openSettings(Screen.CAMERA) }
-        }
         camGrid = IconButton(this, Icon.GRID, C_TEXT).apply {
             setOnClickListener { setGrid(!gridOn) }
         }
-        camTitle = tv("", 15f, C_TEXT, true).apply { setSingleLine() }
+        camTitle = tv("", 15f, C_TEXT, true).apply {
+            setSingleLine()
+            // tap the phone name to choose another phone
+            setOnClickListener { if (rec == Rec.READY && !busy && camMsg == null) scan(forcePick = true) }
+        }
 
         val top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            put(camGear, w = dp(30), h = dp(30))
+            put(View(this@MainActivity), w = dp(30), h = dp(30))   // balances the grid button
             put(camTitle, w = 0, h = ViewGroup.LayoutParams.WRAP_CONTENT, weight = 1f)
             put(camGrid, w = dp(30), h = dp(30))
         }
@@ -331,87 +332,6 @@ class MainActivity : Activity() {
         errorText = tv("", 15f, C_TEXT, true)
         put(errorText, top = 8)
         put(pill("Retry") { scan() }, top = 12)
-        put(pill("Settings", C_CARD) { openSettings(Screen.ERROR) }, top = 6)
-    }
-
-    // 8. Settings
-    private fun buildSettings(): View {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(18))
-        }
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            put(IconButton(this@MainActivity, Icon.BACK, C_TEXT).apply {
-                setOnClickListener { show(settingsFrom) }
-            }, w = dp(34), h = dp(34))
-            put(tv("Settings", 17f, C_TEXT, true), w = 0, weight = 1f)
-        }
-        col.put(header, w = ViewGroup.LayoutParams.MATCH_PARENT)
-
-        col.put(tv("Sound sync", 13f, C_DIM), top = 10)
-        syncValue = tv("", 17f, C_TEXT, true)
-        val syncRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            put(IconButton(this@MainActivity, Icon.MINUS, C_TEXT, C_CARD).apply {
-                setOnClickListener { changeSync(-50) }
-            }, w = dp(40), h = dp(40))
-            put(syncValue, w = dp(96))
-            put(IconButton(this@MainActivity, Icon.PLUS, C_TEXT, C_CARD).apply {
-                setOnClickListener { changeSync(50) }
-            }, w = dp(40), h = dp(40))
-        }
-        col.put(syncRow, top = 4, w = ViewGroup.LayoutParams.MATCH_PARENT)
-        col.put(tv("− sound later   + sound earlier", 11f, C_DIM), top = 2)
-        updateSync()
-
-        col.put(toggleRow("Preview", previewOn) { on ->
-            previewOn = on
-            prefs.edit().putBoolean("preview", on).apply()
-            applyPreviewSetting()
-        }, top = 14, w = ViewGroup.LayoutParams.MATCH_PARENT)
-        col.put(toggleRow("Grid", gridOn) { on -> setGrid(on) }, top = 8, w = ViewGroup.LayoutParams.MATCH_PARENT)
-
-        col.put(pill("Change phone  ›", C_CARD) { scan(forcePick = true) }, top = 14, w = ViewGroup.LayoutParams.MATCH_PARENT)
-
-        col.put(tv("Enter IP manually", 13f, C_DIM), top = 14)
-        manualIp = EditText(this).apply {
-            hint = "192.168.43.1"
-            setHintTextColor(0xFF5F6368.toInt())
-            setTextColor(C_TEXT)
-            textSize = 15f
-            setSingleLine()
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-        }
-        col.put(manualIp, w = ViewGroup.LayoutParams.MATCH_PARENT)
-        settingsMsg = tv("", 12f, C_AMBER)
-        col.put(pill("Use this IP", C_CARD) { useManualIp() }, top = 4, w = ViewGroup.LayoutParams.MATCH_PARENT)
-        col.put(settingsMsg, top = 4)
-
-        return ScrollView(this).apply { addView(col) }
-    }
-
-    private fun toggleRow(label: String, initial: Boolean, onChange: (Boolean) -> Unit): View {
-        var state = initial
-        val btn = pill(if (state) "ON" else "OFF", if (state) C_GREEN else C_CARD) {}
-        fun paint() {
-            btn.text = if (state) "ON" else "OFF"
-            (btn.background as GradientDrawable).setColor(if (state) C_GREEN else C_CARD)
-        }
-        btn.setOnClickListener {
-            state = !state
-            paint()
-            onChange(state)
-        }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            put(tv(label, 16f, C_TEXT).apply { gravity = Gravity.START }, w = 0, weight = 1f)
-            put(btn, w = dp(80))
-        }
     }
 
     // ============================ showing screens ============================
@@ -482,7 +402,7 @@ class MainActivity : Activity() {
         val msg = camMsg
         when {
             msg != null -> setTitle(null, msg, C_AMBER)
-            rec == Rec.READY -> setTitle(C_GREEN, shortName(phoneName), C_TEXT)
+            rec == Rec.READY -> setTitle(C_GREEN, shortName(phoneName) + " ›", C_TEXT)
             rec == Rec.RECORDING -> setTitle(C_RED, mmss(elapsed()), C_TEXT)
             else -> {
                 setTitle(null, "PAUSED ${mmss(elapsed())}", C_AMBER)
@@ -497,7 +417,6 @@ class MainActivity : Activity() {
         camPause.visibility = if (rec == Rec.READY || !canPause) View.GONE else View.VISIBLE
         camPause.icon = if (rec == Rec.PAUSED) Icon.PLAY else Icon.PAUSE
         camStop.visibility = if (rec == Rec.READY) View.GONE else View.VISIBLE
-        camGear.alpha = if (rec == Rec.READY) 1f else 0.25f
         camGrid.alpha = if (gridOn) 1f else 0.45f
         updateTitle()
     }
@@ -510,31 +429,9 @@ class MainActivity : Activity() {
     }
 
     private fun applyPreviewSetting() {
-        if (previewOn) {
-            previewHint.text = "Waiting for camera…"
-            previewHint.visibility = if (preview.drawable == null) View.VISIBLE else View.GONE
-            startPreviewLoop()
-        } else {
-            preview.setImageDrawable(null)
-            previewHint.text = "Preview off"
-            previewHint.visibility = View.VISIBLE
-        }
-    }
-
-    private fun changeSync(delta: Int) {
-        syncMs += delta
-        prefs.edit().putInt("sync", syncMs).apply()
-        updateSync()
-    }
-
-    private fun updateSync() {
-        syncValue.text = (if (syncMs > 0) "+" else "") + "$syncMs ms"
-    }
-
-    private fun openSettings(from: Screen) {
-        settingsFrom = from
-        settingsMsg.text = ""
-        show(Screen.SETTINGS)
+        previewHint.text = "Waiting for camera…"
+        previewHint.visibility = if (preview.drawable == null) View.VISIBLE else View.GONE
+        startPreviewLoop()
     }
 
     override fun onResume() {
@@ -561,7 +458,6 @@ class MainActivity : Activity() {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         when {
-            current == Screen.SETTINGS -> show(settingsFrom)
             rec != Rec.READY || busy -> {}      // do not leave while recording
             else -> super.onBackPressed()
         }
@@ -597,6 +493,7 @@ class MainActivity : Activity() {
         val c = URL("http://$ip:$PORT$path").openConnection() as HttpURLConnection
         c.connectTimeout = connectMs
         c.readTimeout = readMs
+        c.tagWatch()
         try {
             return c.inputStream.bufferedReader().readText()
         } finally {
@@ -683,33 +580,22 @@ class MainActivity : Activity() {
         show(Screen.CAMERA)
     }
 
-    private fun useManualIp() {
-        val ip = manualIp.text.toString().trim()
-        if (ip.isEmpty()) return
-        settingsMsg.text = "Checking…"
-        Thread {
-            val n = probe(ip, 1500, 1500)
-            uiRun {
-                if (n != null) select(ip, n) else settingsMsg.text = "No RemoteCam at $ip"
-            }
-        }.start()
-    }
-
     // ============================ live preview ============================
 
     private fun startPreviewLoop() {
         val ip = phoneIp ?: return
         synchronized(this) {
-            if (previewRunning || !previewOn || !resumed || current != Screen.CAMERA) return
+            if (previewRunning || !resumed || current != Screen.CAMERA) return
             previewRunning = true
         }
         Thread {
             var fails = 0
-            while (previewOn && resumed && phoneIp == ip && current == Screen.CAMERA && !isFinishing) {
+            while (resumed && phoneIp == ip && current == Screen.CAMERA && !isFinishing) {
                 try {
                     val c = URL("http://$ip:$PORT/preview").openConnection() as HttpURLConnection
                     c.connectTimeout = 1500
                     c.readTimeout = 1500
+                    c.tagWatch()
                     if (c.responseCode == 200) {
                         val bytes = c.inputStream.readBytes()
                         val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
@@ -891,7 +777,7 @@ class MainActivity : Activity() {
                 if (st == null || st.startsWith("error")) throw IllegalStateException(st ?: "Video was not saved")
                 uiRun { setStep(0, 2); setStep(1, 1) }
 
-                val reply = uploadAudio(ip, audioFile, audioLeadMs + syncMs)
+                val reply = uploadAudio(ip, audioFile, audioLeadMs)   // sound-sync nudge is applied on the phone
                 if (reply.startsWith("error")) throw IllegalStateException(reply)
                 uiRun { setStep(1, 2); setStep(2, 1) }
 
@@ -935,6 +821,7 @@ class MainActivity : Activity() {
         c.doOutput = true
         c.setFixedLengthStreamingMode(file.length())
         c.setRequestProperty("X-Lead-Ms", leadMs.toString())
+        c.tagWatch()
         c.connectTimeout = 5000
         c.readTimeout = 60000
         try {
