@@ -5,6 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ContentValues
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -12,6 +19,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -23,21 +32,29 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 const val PORT = 8080
 
 /**
- * Foreground service: runs a small HTTP server for the watch and records video
- * (no audio) with the phone camera, even when the phone screen is off.
+ * Foreground service on the phone:
+ *  - HTTP server for the watch (commands, live preview, audio upload, video download)
+ *  - records video (no audio) with the back camera
+ *  - merges the watch's audio into the video
  */
 class ServerService : LifecycleService() {
 
@@ -47,9 +64,25 @@ class ServerService : LifecycleService() {
 
     @Volatile private var status = "idle"
     @Volatile private var startedAt = 0L
+    @Volatile private var cmdAt = 0L
+    @Volatile private var startDelayMs = 0L
+    @Volatile private var currentName = ""
+    @Volatile private var lastUri: Uri? = null
+    @Volatile private var finalFile: File? = null
+    @Volatile private var finalName = ""
+
     private var recording: Recording? = null
     private var provider: ProcessCameraProvider? = null
-    var lastUri: Uri? = null // used later to send the video to the watch
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var bound = false
+    private var binding = false
+    private val pending = mutableListOf<() -> Unit>()
+    private val analysisExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile private var latestJpeg: ByteArray? = null
+    @Volatile private var lastFrameAt = 0L
+    @Volatile private var lastPreviewAsk = 0L
+    private var idleStarted = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
@@ -58,10 +91,14 @@ class ServerService : LifecycleService() {
             running = true
             thread { runServer() }
         }
+        if (!idleStarted) {
+            idleStarted = true
+            main.postDelayed(idleCheck, 3000)
+        }
         return START_STICKY
     }
 
-    // ---------------- HTTP server ----------------
+    // ============================ HTTP server ============================
 
     private fun runServer() {
         try {
@@ -79,44 +116,121 @@ class ServerService : LifecycleService() {
         }
     }
 
+    private fun readLine(ins: InputStream): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val b = ins.read()
+            if (b == -1) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) break
+            if (b != '\r'.code) sb.append(b.toChar())
+        }
+        return sb.toString()
+    }
+
+    private fun respond(out: OutputStream, code: Int, type: String, body: ByteArray) {
+        val reason = when (code) { 200 -> "OK"; 204 -> "No Content"; 404 -> "Not Found"; else -> "Error" }
+        out.write(
+            ("HTTP/1.1 $code $reason\r\nContent-Type: $type\r\n" +
+                "Content-Length: ${body.size}\r\nConnection: close\r\n\r\n").toByteArray()
+        )
+        out.write(body)
+        out.flush()
+    }
+
     private fun handle(socket: Socket) {
         socket.use { s ->
-            val reader = BufferedReader(InputStreamReader(s.getInputStream()))
-            val requestLine = reader.readLine() ?: return
-            val path = requestLine.split(" ").getOrNull(1) ?: "/"
-            while (true) { // skip headers
-                val h = reader.readLine()
-                if (h.isNullOrEmpty()) break
-            }
-            val body = when {
-                path.startsWith("/ping") -> "pong"
-                path.startsWith("/name") -> "RemoteCam:${Build.MANUFACTURER} ${Build.MODEL}"
-                path.startsWith("/start") -> { main.post { startRecording() }; "starting" }
-                path.startsWith("/stop") -> { main.post { stopRecording() }; "stopping" }
-                path.startsWith("/status") -> statusText()
-                else -> "unknown command"
-            }
-            val bytes = body.toByteArray()
+            s.soTimeout = 60000
+            val ins = BufferedInputStream(s.getInputStream())
             val out = s.getOutputStream()
-            out.write(
-                ("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" +
-                    "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
-            )
-            out.write(bytes)
-            out.flush()
+
+            val requestLine = readLine(ins) ?: return
+            val parts = requestLine.split(" ")
+            val method = parts[0]
+            val path = parts.getOrElse(1) { "/" }.substringBefore('?')
+            val headers = mutableMapOf<String, String>()
+            while (true) {
+                val h = readLine(ins) ?: break
+                if (h.isEmpty()) break
+                val i = h.indexOf(':')
+                if (i > 0) headers[h.substring(0, i).trim().lowercase()] = h.substring(i + 1).trim()
+            }
+
+            when {
+                path == "/preview" -> {
+                    lastPreviewAsk = SystemClock.elapsedRealtime()
+                    if (!bound && !binding && status != "recording") main.post { ensureBound() }
+                    val jpg = latestJpeg
+                    if (jpg == null) respond(out, 204, "text/plain", ByteArray(0))
+                    else respond(out, 200, "image/jpeg", jpg)
+                }
+
+                path == "/video" -> {
+                    val f = finalFile
+                    if (f != null && f.exists() && status.startsWith("ready")) {
+                        out.write(
+                            ("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\n" +
+                                "Content-Length: ${f.length()}\r\nConnection: close\r\n\r\n").toByteArray()
+                        )
+                        f.inputStream().use { it.copyTo(out, 65536) }
+                        out.flush()
+                    } else {
+                        respond(out, 404, "text/plain", "no video".toByteArray())
+                    }
+                }
+
+                path == "/audio" && method == "POST" -> {
+                    val len = headers["content-length"]?.toLongOrNull() ?: -1L
+                    val lead = headers["x-lead-ms"]?.toLongOrNull() ?: 0L
+                    if (len <= 0 || lastUri == null || status != "stopped") {
+                        respond(out, 200, "text/plain", "error: bad audio request (status=$status)".toByteArray())
+                    } else {
+                        val f = File(cacheDir, "audio_in.m4a")
+                        var remaining = len
+                        FileOutputStream(f).use { fo ->
+                            val buf = ByteArray(16384)
+                            while (remaining > 0) {
+                                val n = ins.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                                if (n < 0) break
+                                fo.write(buf, 0, n)
+                                remaining -= n
+                            }
+                        }
+                        if (remaining > 0) {
+                            respond(out, 200, "text/plain", "error: audio upload incomplete".toByteArray())
+                        } else {
+                            status = "muxing"
+                            respond(out, 200, "text/plain", "muxing".toByteArray())
+                            runMux(f, lead)
+                        }
+                    }
+                }
+
+                else -> {
+                    val body = when {
+                        path.startsWith("/ping") -> "pong"
+                        path.startsWith("/name") -> "RemoteCam:${Build.MANUFACTURER} ${Build.MODEL}"
+                        path.startsWith("/start") -> { cmdAt = SystemClock.elapsedRealtime(); main.post { startRecording() }; "starting" }
+                        path.startsWith("/stop") -> { main.post { stopRecording() }; "stopping" }
+                        path.startsWith("/status") -> statusText()
+                        else -> "unknown command"
+                    }
+                    respond(out, 200, "text/plain", body.toByteArray())
+                }
+            }
         }
     }
 
     private fun statusText(): String =
-        if (status == "recording") {
-            "recording ${(SystemClock.elapsedRealtime() - startedAt) / 1000}s"
-        } else status
+        if (status == "recording") "recording ${(SystemClock.elapsedRealtime() - startedAt) / 1000}s"
+        else status
 
-    // ---------------- Camera ----------------
+    // ============================ Camera ============================
 
-    private fun startRecording() {
-        if (status == "recording" || status == "starting") return
-        status = "starting"
+    private fun ensureBound(onReady: (() -> Unit)? = null) {
+        if (bound) { onReady?.invoke(); return }
+        if (onReady != null) pending += onReady
+        if (binding) return
+        binding = true
 
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
@@ -132,54 +246,245 @@ class ServerService : LifecycleService() {
                         )
                     )
                     .build()
-                val videoCapture = VideoCapture.withOutput(recorder)
+                val vc = VideoCapture.withOutput(recorder)
+
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                analysis.setAnalyzer(analysisExecutor) { img -> handleFrame(img) }
 
                 p.unbindAll()
-                p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, videoCapture)
+                p.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, vc, analysis)
+                videoCapture = vc
+                bound = true
+                binding = false
 
-                val name = "remotecam_" +
-                    SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, name)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/RemoteCam")
-                }
-                val output = MediaStoreOutputOptions.Builder(
-                    contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                ).setContentValues(values).build()
-
-                // No withAudioEnabled(): the sound will come from the watch later.
-                recording = recorder.prepareRecording(this, output)
-                    .start(ContextCompat.getMainExecutor(this)) { event ->
-                        when (event) {
-                            is VideoRecordEvent.Start -> {
-                                startedAt = SystemClock.elapsedRealtime()
-                                status = "recording"
-                            }
-                            is VideoRecordEvent.Finalize -> {
-                                recording = null
-                                provider?.unbindAll()
-                                if (event.hasError()) {
-                                    status = "error: code ${event.error}"
-                                } else {
-                                    lastUri = event.outputResults.outputUri
-                                    status = "saved: $name.mp4"
-                                }
-                            }
-                            else -> {}
-                        }
-                    }
+                val todo = pending.toList()
+                pending.clear()
+                todo.forEach { it() }
             } catch (e: Exception) {
+                binding = false
+                pending.clear()
                 status = "error: ${e.message}"
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun unbind() {
+        try { provider?.unbindAll() } catch (e: Exception) {}
+        bound = false
+        videoCapture = null
+        latestJpeg = null
+    }
+
+    /** Camera is only kept on while the watch is looking at the preview or recording. */
+    private val idleCheck = object : Runnable {
+        override fun run() {
+            val busy = status == "recording" || status == "starting"
+            if (bound && !busy && SystemClock.elapsedRealtime() - lastPreviewAsk > 10_000) unbind()
+            main.postDelayed(this, 3000)
+        }
+    }
+
+    /** Turns each camera frame into a small JPEG for the watch preview. */
+    private fun handleFrame(img: ImageProxy) {
+        try {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastFrameAt < 130) return
+            lastFrameAt = now
+
+            val bmp = img.toBitmap()
+            val scale = 320f / maxOf(bmp.width, bmp.height)
+            val m = Matrix().apply {
+                postRotate(img.imageInfo.rotationDegrees.toFloat())
+                postScale(scale, scale)
+            }
+            val out = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            val baos = ByteArrayOutputStream()
+            out.compress(Bitmap.CompressFormat.JPEG, 55, baos)
+            latestJpeg = baos.toByteArray()
+            if (out !== bmp) out.recycle()
+            bmp.recycle()
+        } catch (e: Exception) {
+            // skip this frame
+        } finally {
+            img.close()
+        }
+    }
+
+    private fun startRecording() {
+        if (status == "recording" || status == "starting") return
+        status = "starting"
+        finalFile = null
+        lastPreviewAsk = SystemClock.elapsedRealtime()
+        ensureBound { doStart() }
+    }
+
+    private fun doStart() {
+        val vc = videoCapture
+        if (vc == null) {
+            status = "error: camera not ready"
+            return
+        }
+        try {
+            currentName = "remotecam_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, currentName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/RemoteCam")
+            }
+            val output = MediaStoreOutputOptions.Builder(
+                contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            ).setContentValues(values).build()
+
+            // No withAudioEnabled(): the sound comes from the watch.
+            recording = vc.output.prepareRecording(this, output)
+                .start(ContextCompat.getMainExecutor(this)) { event ->
+                    when (event) {
+                        is VideoRecordEvent.Start -> {
+                            startedAt = SystemClock.elapsedRealtime()
+                            startDelayMs = startedAt - cmdAt
+                            status = "recording"
+                        }
+                        is VideoRecordEvent.Finalize -> {
+                            recording = null
+                            if (event.hasError()) {
+                                status = "error: code ${event.error}"
+                            } else {
+                                lastUri = event.outputResults.outputUri
+                                status = "stopped"
+                            }
+                        }
+                        else -> {}
+                    }
+                }
+        } catch (e: Exception) {
+            status = "error: ${e.message}"
+        }
     }
 
     private fun stopRecording() {
         recording?.stop()
     }
 
-    // ---------------- Notification ----------------
+    // ============================ Merge video + watch audio ============================
+
+    private fun runMux(audio: File, leadMs: Long) {
+        val uri = lastUri
+        if (uri == null) {
+            status = "error: no video"
+            return
+        }
+        try {
+            // audio starts earlier than the video by: lead (watch side) + camera start delay (phone side)
+            val trimUs = (leadMs + startDelayMs) * 1000L
+            val out = muxFinal(uri, audio, trimUs)
+
+            val name = "${currentName}_sound.mp4"
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/RemoteCam")
+            }
+            val galleryUri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            if (galleryUri != null) {
+                contentResolver.openOutputStream(galleryUri)?.use { o ->
+                    out.inputStream().use { it.copyTo(o) }
+                }
+                try { contentResolver.delete(uri, null, null) } catch (e: Exception) {} // remove silent copy
+            }
+            finalFile = out
+            finalName = name
+            status = "ready: $name"
+        } catch (e: Exception) {
+            status = "error: mux ${e.message}"
+        }
+    }
+
+    private fun muxFinal(videoUri: Uri, audioFile: File, trimUs: Long): File {
+        val outFile = File(cacheDir, "final.mp4")
+        if (outFile.exists()) outFile.delete()
+
+        val mmr = MediaMetadataRetriever()
+        mmr.setDataSource(this, videoUri)
+        val rotation = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+        val durMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 3_600_000L
+        mmr.release()
+        val videoDurUs = durMs * 1000L
+
+        val vEx = MediaExtractor()
+        val aEx = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            vEx.setDataSource(this, videoUri, null)
+            aEx.setDataSource(audioFile.absolutePath)
+
+            fun findTrack(ex: MediaExtractor, prefix: String): Int {
+                for (i in 0 until ex.trackCount) {
+                    val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith(prefix)) return i
+                }
+                return -1
+            }
+            val vT = findTrack(vEx, "video/")
+            val aT = findTrack(aEx, "audio/")
+            if (vT < 0) throw IllegalStateException("no video track")
+            if (aT < 0) throw IllegalStateException("no audio track")
+            vEx.selectTrack(vT)
+            aEx.selectTrack(aT)
+
+            val m = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = m
+            m.setOrientationHint(rotation)
+            val vOut = m.addTrack(vEx.getTrackFormat(vT))
+            val aOut = m.addTrack(aEx.getTrackFormat(aT))
+            m.start()
+
+            val vBase = maxOf(vEx.sampleTime, 0L)
+            val buf = ByteBuffer.allocate(4 * 1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+            var vDone = false
+            var aDone = false
+
+            while (true) {
+                val vt = if (vDone) -1L else vEx.sampleTime
+                val ast = if (aDone) -1L else aEx.sampleTime
+                if (!vDone && vt < 0) vDone = true
+                if (!aDone && ast < 0) aDone = true
+                if (vDone && aDone) break
+
+                val vRel = vt - vBase
+                val aPts = ast - trimUs
+                val takeVideo = !vDone && (aDone || vRel <= aPts)
+
+                if (takeVideo) {
+                    val size = vEx.readSampleData(buf, 0)
+                    info.set(0, size, vRel, vEx.sampleFlags)
+                    m.writeSampleData(vOut, buf, info)
+                    vEx.advance()
+                } else {
+                    if (aPts > videoDurUs) {
+                        aDone = true
+                    } else if (aPts < 0) {
+                        aEx.advance() // sound that happened before the video started
+                    } else {
+                        val size = aEx.readSampleData(buf, 0)
+                        info.set(0, size, aPts, aEx.sampleFlags)
+                        m.writeSampleData(aOut, buf, info)
+                        aEx.advance()
+                    }
+                }
+            }
+            m.stop()
+        } finally {
+            try { muxer?.release() } catch (e: Exception) {}
+            vEx.release()
+            aEx.release()
+        }
+        return outFile
+    }
+
+    // ============================ Notification ============================
 
     private fun buildNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
@@ -195,7 +500,9 @@ class ServerService : LifecycleService() {
 
     override fun onDestroy() {
         running = false
+        main.removeCallbacks(idleCheck)
         recording?.stop()
+        unbind()
         try { server?.close() } catch (e: Exception) {}
         super.onDestroy()
     }
