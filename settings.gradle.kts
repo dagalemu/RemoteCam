@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "RemoteCam"
-include(":mobile", ":wear")
+include(":app")
